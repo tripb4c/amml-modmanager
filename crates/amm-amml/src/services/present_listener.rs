@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use amm_ffi::types::AmmHostFrameInput;
 use amm_overlay::{OverlayHost, PresentPace, SurfaceRenderer};
@@ -27,6 +28,10 @@ pub struct PresentListener {
     present_args: AtomicU64,
     // the surface of this bind was logged; cleared at `SurfaceLost`
     bound_logged: AtomicBool,
+    // the `now_ms` of the last `FramePresent` that had a surface; the present watchdog's liveness probe
+    last_present_ms: Arc<AtomicU64>,
+    // set when this listener drops, stops the present watchdog thread
+    watchdog_stop: Arc<AtomicBool>,
 }
 
 impl PresentListener {
@@ -52,6 +57,8 @@ impl PresentListener {
             pace: PresentPace::new(),
             present_args: AtomicU64::new(0),
             bound_logged: AtomicBool::new(false),
+            last_present_ms: Arc::new(AtomicU64::new(0)),
+            watchdog_stop: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -76,7 +83,57 @@ impl PresentListener {
             ctx,
             events.listen::<RenderDeviceReset>(HookOrder::NORMAL, move |event, _| reset.on_device_reset(event)),
         )?;
+        self.spawn_watchdog();
         Ok(())
+    }
+
+    /// The poll period of the present watchdog.
+    const WATCHDOG_PERIOD: Duration = Duration::from_millis(500);
+    /// No `FramePresent` with a surface for this long means the bind starved.
+    const WATCHDOG_STARVE_MS: u64 = 2_000;
+    /// The minimum time between kicks while a bind stays starved.
+    const WATCHDOG_COOLDOWN_MS: u64 = 20_000;
+
+    /// The present watchdog: a bind that went stale delivers no more `FramePresent`s, so the mod layers and the
+    /// panel stop drawing while the toggle state still reports open. The watchdog runs off the render thread and
+    /// re-anchors a starved bind by kicking `RenderSizeControl`, the same give-back round-trip a healthy bind
+    /// does on its first frame. It stops when this listener drops. It only posts a size message, so it never
+    /// steals focus or opens a window.
+    fn spawn_watchdog(self: &Arc<Self>) {
+        let stop = Arc::clone(&self.watchdog_stop);
+        let last_present_ms = Arc::clone(&self.last_present_ms);
+        let clock = self.clock;
+        let window = self.window;
+        let size = Arc::clone(&self.size);
+        let log = self.log;
+        let watchdog = std::thread::Builder::new()
+            .name(String::from("present-watchdog"))
+            .spawn(move || {
+                let mut last_kick_ms = 0u64;
+                loop {
+                    std::thread::sleep(Self::WATCHDOG_PERIOD);
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let now = clock.now_ms();
+                    let last = last_present_ms.load(Ordering::Relaxed);
+                    if last == 0 || now.saturating_sub(last) < Self::WATCHDOG_STARVE_MS {
+                        continue; // nothing bound yet, or frames are flowing
+                    }
+                    if !window.is_foreground().unwrap_or(false) {
+                        continue; // the game is not in front; nothing to re-anchor
+                    }
+                    if now.saturating_sub(last_kick_ms) < Self::WATCHDOG_COOLDOWN_MS {
+                        continue;
+                    }
+                    last_kick_ms = now;
+                    size.kick();
+                    log.info("present watchdog kick", &[]);
+                }
+            });
+        if let Err(error) = watchdog {
+            log.warn("present watchdog failed to start", &[("error", &error.to_string())]);
+        }
     }
 
     /// `FramePresent` in `MODS`: the host frame, its mod layers, then its size message to the game window.
@@ -88,6 +145,7 @@ impl PresentListener {
             return;
         };
         self.log_bound(&surface);
+        self.last_present_ms.store(self.clock.now_ms(), Ordering::Relaxed);
         let input = self.frame_input(&surface);
         self.lock().draw_mods(&surface, &input);
         if let Some(message) = self.host.take_size_message() {
@@ -157,5 +215,11 @@ impl PresentListener {
     // a panic in a listener is caught by the loader, so a poisoned lock still holds a renderer worth using
     fn lock(&self) -> MutexGuard<'_, SurfaceRenderer> {
         self.renderer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for PresentListener {
+    fn drop(&mut self) {
+        self.watchdog_stop.store(true, Ordering::Relaxed);
     }
 }

@@ -72,6 +72,22 @@ impl RenderSizeControl {
         self.cell.window_changed();
     }
 
+    /// The present watchdog's kick: give the game window back its own client size. No size is forced, so `send`
+    /// posts a give-back (`request_size(None)`); the loader turns that into a `WM_SIZE` of the current size, the
+    /// game resizes its chain to the same size, and the loader raises `SwapChainResized`, which re-anchors an
+    /// overlay bind that went stale. It mirrors the round-trip a healthy bind does on its first frame. A
+    /// minimised window has no client size (and a 0 by 0 one would only resize the chain to nothing), so there
+    /// is nothing to re-anchor to.
+    pub fn kick(&self) {
+        let Some(client) = self.window.client_size() else {
+            return;
+        };
+        if client.width == 0 || client.height == 0 {
+            return;
+        }
+        self.send(RenderSize::new(0, 0));
+    }
+
     /// Sends the size message of a host frame to the game window: the forced size, or the window's own size when
     /// the message is the give-back after a forced size ended. A request that changes is logged; the keep-alive
     /// resends of the same size are not.
