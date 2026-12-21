@@ -106,31 +106,29 @@ impl PresentListener {
         let window = self.window;
         let size = Arc::clone(&self.size);
         let log = self.log;
-        let watchdog = std::thread::Builder::new()
-            .name(String::from("present-watchdog"))
-            .spawn(move || {
-                let mut last_kick_ms = 0u64;
-                loop {
-                    std::thread::sleep(Self::WATCHDOG_PERIOD);
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let now = clock.now_ms();
-                    let last = last_present_ms.load(Ordering::Relaxed);
-                    if last == 0 || now.saturating_sub(last) < Self::WATCHDOG_STARVE_MS {
-                        continue; // nothing bound yet, or frames are flowing
-                    }
-                    if !window.is_foreground().unwrap_or(false) {
-                        continue; // the game is not in front; nothing to re-anchor
-                    }
-                    if now.saturating_sub(last_kick_ms) < Self::WATCHDOG_COOLDOWN_MS {
-                        continue;
-                    }
-                    last_kick_ms = now;
-                    size.kick();
-                    log.info("present watchdog kick", &[]);
+        let watchdog = std::thread::Builder::new().name(String::from("present-watchdog")).spawn(move || {
+            let mut last_kick_ms = 0u64;
+            loop {
+                std::thread::sleep(Self::WATCHDOG_PERIOD);
+                if stop.load(Ordering::Relaxed) {
+                    break;
                 }
-            });
+                let now = clock.now_ms();
+                let last = last_present_ms.load(Ordering::Relaxed);
+                if last == 0 || now.saturating_sub(last) < Self::WATCHDOG_STARVE_MS {
+                    continue; // nothing bound yet, or frames are flowing
+                }
+                if !window.is_foreground().unwrap_or(false) {
+                    continue; // the game is not in front; nothing to re-anchor
+                }
+                if now.saturating_sub(last_kick_ms) < Self::WATCHDOG_COOLDOWN_MS {
+                    continue;
+                }
+                last_kick_ms = now;
+                size.kick();
+                log.info("present watchdog kick", &[]);
+            }
+        });
         if let Err(error) = watchdog {
             log.warn("present watchdog failed to start", &[("error", &error.to_string())]);
         }
