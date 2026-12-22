@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use amm_core::structs::render::RenderSize;
 use amm_ffi::services::HostCell;
@@ -72,12 +73,21 @@ impl RenderSizeControl {
         self.cell.window_changed();
     }
 
-    /// The present watchdog's kick: give the game window back its own client size. No size is forced, so `send`
-    /// posts a give-back (`request_size(None)`); the loader turns that into a `WM_SIZE` of the current size, the
-    /// game resizes its chain to the same size, and the loader raises `SwapChainResized`, which re-anchors an
-    /// overlay bind that went stale. It mirrors the round-trip a healthy bind does on its first frame. A
-    /// minimised window has no client size (and a 0 by 0 one would only resize the chain to nothing), so there
-    /// is nothing to re-anchor to.
+    /// The pause a kick leaves between its two size messages, so the game resizes its chain to the first size
+    /// before the second arrives. The watchdog only kicks while the bind is starved and the game is in front,
+    /// at a 20 s cooldown, so a short settle here costs nothing.
+    const KICK_SETTLE: Duration = Duration::from_millis(250);
+
+    /// The present watchdog's kick: a real size round-trip that makes the game resize its swap chain, so the
+    /// loader raises `SwapChainResized`, which re-anchors an overlay bind that went stale.
+    ///
+    /// A bare give-back (`request_size(None)`) posts the client size the chain already renders at; the game has
+    /// no size change to act on, so no `SwapChainResized` follows and a starved bind never re-anchors. The kick
+    /// therefore posts a size that genuinely differs from the client size (`Some(client + 1 px)`), waits for
+    /// the game to resize its chain to it, then gives the client size back (`None`): two real size changes,
+    /// two `SwapChainResized`s, and the window ends on its own client size again. Both messages are the loader's
+    /// own posts, raised injected, so the round-trip never loops. A minimised window has no client size (and a
+    /// 0 by 0 one would only resize the chain to nothing), so there is nothing to re-anchor to.
     pub fn kick(&self) {
         let Some(client) = self.window.client_size() else {
             return;
@@ -85,7 +95,19 @@ impl RenderSizeControl {
         if client.width == 0 || client.height == 0 {
             return;
         }
-        self.send(RenderSize::new(0, 0));
+        let kick_size = Size { width: client.width, height: client.height.saturating_add(1) };
+        if let Err(error) = self.window.request_size(Some(kick_size)) {
+            self.log.warn("render size kick refused", &[("error", &error.to_string())]);
+            return;
+        }
+        let (width, height) = (kick_size.width.to_string(), kick_size.height.to_string());
+        self.log.info("render size kick requested", &[("width", &width), ("height", &height)]);
+        std::thread::sleep(Self::KICK_SETTLE);
+        if let Err(error) = self.window.request_size(None) {
+            self.log.warn("render size kick give-back refused", &[("error", &error.to_string())]);
+            return;
+        }
+        self.log.info("render size kick given back", &[]);
     }
 
     /// Sends the size message of a host frame to the game window: the forced size, or the window's own size when
