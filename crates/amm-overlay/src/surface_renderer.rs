@@ -39,7 +39,16 @@ pub struct SurfaceRenderer {
 
 impl SurfaceRenderer {
     pub fn new(host: &'static dyn OverlayHost) -> Self {
-        Self { host, device: None, renderer: None, epoch: None, failed: false, picture_logged: false, held: None, gate_tick: 0 }
+        Self {
+            host,
+            device: None,
+            renderer: None,
+            epoch: None,
+            failed: false,
+            picture_logged: false,
+            held: None,
+            gate_tick: 0,
+        }
     }
 
     /// Draws every layer of the host frame for `input` into `surface.target()`: `draw_mods`, then `draw_manager`.
