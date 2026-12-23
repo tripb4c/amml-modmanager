@@ -58,7 +58,7 @@ impl SurfaceRenderer {
         self.gate_tick = self.gate_tick.wrapping_add(1);
         let game_ready = host.game_ready();
         if !game_ready || !self.ensure(surface) {
-            if self.gate_tick % 60 == 0 {
+            if self.gate_tick.is_multiple_of(60) {
                 curia::info!("DEBUG overlay L56 gate skip", {
                     game_ready: game_ready,
                     epoch: surface.device_epoch()
