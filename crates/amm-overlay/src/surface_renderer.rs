@@ -33,11 +33,13 @@ pub struct SurfaceRenderer {
     picture_logged: bool,
     // the frame of this present whose manager layers wait for `draw_manager`
     held: Option<HeldFrame>,
+    // DEBUG: throttle the L56 gate log to ~1/sec
+    gate_tick: u64,
 }
 
 impl SurfaceRenderer {
     pub fn new(host: &'static dyn OverlayHost) -> Self {
-        Self { host, device: None, renderer: None, epoch: None, failed: false, picture_logged: false, held: None }
+        Self { host, device: None, renderer: None, epoch: None, failed: false, picture_logged: false, held: None, gate_tick: 0 }
     }
 
     /// Draws every layer of the host frame for `input` into `surface.target()`: `draw_mods`, then `draw_manager`.
@@ -53,7 +55,15 @@ impl SurfaceRenderer {
     pub fn draw_mods(&mut self, surface: &DrawSurface<'_>, input: &AmmHostFrameInput) -> DrawReport {
         self.held = None;
         let host = self.host;
-        if !host.game_ready() || !self.ensure(surface) {
+        self.gate_tick = self.gate_tick.wrapping_add(1);
+        let game_ready = host.game_ready();
+        if !game_ready || !self.ensure(surface) {
+            if self.gate_tick % 60 == 0 {
+                curia::info!("DEBUG overlay L56 gate skip", {
+                    game_ready: game_ready,
+                    epoch: surface.device_epoch()
+                });
+            }
             host.frame_skipped();
             return DrawReport::default();
         }
@@ -175,7 +185,15 @@ impl SurfaceRenderer {
             self.surface_lost();
         }
         self.epoch = Some(epoch);
-        let Some(device) = surface.device().with(ID3D11Device::clone) else {
+        let device = surface.device();
+        let cloned = device.with(ID3D11Device::clone);
+        if cloned.is_none() {
+            curia::info!("DEBUG overlay L178 device clone None", {
+                epoch: epoch,
+                wrapped: surface.wrapped()
+            });
+        }
+        let Some(device) = cloned else {
             self.failed = true;
             return false;
         };
